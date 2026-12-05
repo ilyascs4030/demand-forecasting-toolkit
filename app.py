@@ -1,4 +1,6 @@
-"""Run with: python -m streamlit run app.py"""
+"""Install: pip install streamlit pandas numpy scikit-learn lightgbm
+Run: python -m streamlit run app.py
+"""
 import numpy as np
 import pandas as pd
 
@@ -7,10 +9,6 @@ try:
 except (ImportError, OSError):
     LGBMRegressor = None
 
-MA = "Recent mean"
-WEEK = "Weekday mean"
-TREE = "LightGBM"
-FIX = "LightGBM, adjusted lags"
 HOURS = "stock_hour6_22_cnt"
 
 
@@ -19,7 +17,7 @@ def sample():
     dates = pd.date_range("2025-01-01", periods=180)
     parts = []
     for sku, level in [("SAMPLE-A", 12), ("SAMPLE-B", 26)]:
-        demand = rng.poisson(level + 8 * (dates.dayofweek >= 5))
+        demand = rng.poisson(level + 8 * (dates.day_of_week >= 5))
         supply = np.where(rng.random(len(dates)) < .18, level // 2, 100)
         parts.append(pd.DataFrame({"Date": dates, "SKU": sku,
                                    "Units sold": np.minimum(demand, supply),
@@ -52,133 +50,132 @@ def validate(data):
             raise ValueError(f"{HOURS} must be a whole number from 0 to 17.")
         if "Stockout" in d and d["Stockout"].ne(hours.gt(0)).any():
             raise ValueError("The stock-out flag and hour count disagree.")
+        d[HOURS] = hours.astype(float)
         d["Stockout"] = hours.gt(0)
     return d.sort_values("Date")
 
 
-def repair_lags(sales, clean):
-    # Every estimate uses only earlier fully stocked observations.
-    known = sales.where(clean)
-    weekday = known.groupby(known.index.dayofweek).transform(
-        lambda s: s.shift().rolling(4, min_periods=1).median())
-    reference = weekday.fillna(known.shift().rolling(28, min_periods=1).median())
-    lower_bound = pd.concat([sales, reference], axis=1).max(axis=1)
-    return sales.where(clean, lower_bound).where(sales.notna())
-
-
-def features(s):
-    x = pd.DataFrame(index=s.index)
+def features(history):
+    """One row per target day; only weekday is taken from that day."""
+    sales = history["Units sold"]
+    x = pd.DataFrame(index=sales.index)
     for lag in [1, 2, 3, 4, 5, 6, 7, 14, 28]:
-        x[f"lag{lag}"] = s.shift(lag)
-    past = s.shift()
-    x["mean7"] = past.rolling(7, min_periods=1).mean()
-    x["mean28"] = past.rolling(28, min_periods=1).mean()
-    x["trend"] = x["mean7"] - x["mean28"]
-    x["weekday"] = s.index.dayofweek
+        x[f"sales_lag_{lag}"] = sales.shift(lag)
+    x["weekday"] = sales.index.day_of_week
+    past_sales = sales.shift()
+    for width in (7, 28):
+        x[f"sales_mean_{width}"] = past_sales.rolling(width, min_periods=1).mean()
+    x["trend"] = x["sales_mean_7"] - x["sales_mean_28"]
+
+    if "Stockout" in history:
+        flag = history["Stockout"].astype(float)
+        clean = sales.where(flag.eq(0))
+        x["prior_stockout_flag"] = flag.shift()
+        for width in (7, 28):
+            x[f"clean_mean_{width}"] = clean.shift().rolling(width, min_periods=1).mean()
+            x[f"clean_fraction_{width}"] = (1 - flag).shift().rolling(width, min_periods=1).mean()
+        weekly = pd.concat([clean.shift(k) for k in (7, 14, 21, 28)], axis=1)
+        x["same_weekday_clean_mean"] = weekly.mean(axis=1)
+        x["same_weekday_clean_count"] = weekly.count(axis=1)
+    if HOURS in history:
+        x["prior_stockout_hours"] = history[HOURS].shift()
     return x
 
 
-def candidates(hist, days, clean_only):
-    sales = hist["Units sold"]
-    clean = hist["Stockout"].eq(False) if clean_only else sales.notna()
-    target = sales.where(clean)
-    known = target.dropna()
-    dates = pd.date_range(hist.index[-1] + pd.Timedelta(days=1), periods=days)
-    out = pd.DataFrame(index=dates)
+def target(history, clean_only):
+    sales = history["Units sold"]
+    return sales.where(history["Stockout"].eq(False)) if clean_only else sales
+
+
+def fit(history, clean_only):
+    y = target(history, clean_only)
+    known = y.dropna()
     if known.empty:
-        return out
-    recent = known.tail(7).mean()
-    out[MA] = recent
-    # Use up to four recent observations of the same weekday.
-    means = known.groupby(known.index.dayofweek).tail(4)
-    means = means.groupby(means.index.dayofweek).mean()
-    out[WEEK] = [means.get(day.weekday(), recent) for day in dates]
-    if LGBMRegressor is None or len(known) < 42:
-        return out
-    histories = {TREE: sales}
-    if clean_only and hist["Stockout"].eq(True).any():
-        histories[FIX] = repair_lags(sales, clean)
-    for name, series in histories.items():
-        x = features(series)
-        train = target.notna() & x["mean7"].notna()
-        if train.sum() < 42:
-            continue
-        model = LGBMRegressor(n_estimators=80, num_leaves=7, min_child_samples=6,
-                              learning_rate=.05, verbosity=-1, random_state=42, n_jobs=1)
-        model.fit(x.loc[train], target.loc[train])
-        window = series.tail(28).copy()
-        values = []
-        for day in dates:
-            window.loc[day] = np.nan
-            row = features(window).iloc[[-1]]
-            value = max(0.0, float(model.predict(row)[0]))
-            values.append(value)
-            window.loc[day] = value
-            window = window.tail(28)
-        out[name] = values
-    return out
+        return None, np.nan, "No eligible sales observations"
+    baseline = float(known.tail(7).mean())
+    x = features(history)
+    eligible = y.notna() & x["sales_mean_7"].notna()
+    if LGBMRegressor is None:
+        return None, baseline, "Recent mean (LightGBM unavailable)"
+    if eligible.sum() < 42:
+        return None, baseline, "Recent mean (fewer than 42 eligible training rows)"
+    model = LGBMRegressor(objective="regression", n_estimators=60, max_depth=4,
+                          num_leaves=16, learning_rate=.08, random_state=0,
+                          deterministic=True, force_col_wise=True, n_jobs=1, verbosity=-1)
+    model.fit(x.loc[eligible], y.loc[eligible])
+    return model, baseline, "History L2 · LightGBM"
 
 
-def run_track(hist, days, clean_only):
-    final = candidates(hist, days, clean_only)
-    if final.empty:
-        return None, None, pd.DataFrame()
-    # Reserve the most recent full horizon for an independent final check.
-    folds = []
-    for offset in (3, 2, 1):
-        cut = len(hist) - offset * days
-        if cut < 14:
-            continue
-        test = hist.iloc[cut:cut + days]
-        truth = test["Units sold"]
+def forecast(history, horizon, fitted, clean_only):
+    model, baseline, _ = fitted
+    dates = pd.date_range(history.index[-1] + pd.Timedelta(days=1), periods=horizon)
+    if model is None:
+        return pd.Series(baseline, index=dates)
+    # Actual history ends at the origin. Future sales feed later lag features.
+    window = history.tail(28).reindex(history.tail(28).index.append(dates)).copy()
+    for day in dates:
+        row = features(window.loc[:day]).tail(1)
+        value = max(0.0, float(model.predict(row)[0]))
+        window.at[day, "Units sold"] = value
         if clean_only:
-            truth = truth.where(test["Stockout"].eq(False))
-        truth = truth.dropna()
-        if truth.empty:
-            continue
-        pred = candidates(hist.iloc[:cut], days, clean_only)
-        if pred.empty:
-            continue
-        errors = pred.loc[truth.index].sub(truth, axis=0)
-        folds.append((offset, errors))
-    earlier = [errors for offset, errors in folds if offset > 1]
-    winner = MA
-    if earlier:
-        # Only compare methods scored on every date in the selection folds.
-        common = pd.concat(earlier).dropna(axis=1)
-        names = [name for name in final if name in common]
-        if names:
-            winner = common[names].abs().mean().idxmin()
+            window.at[day, "Stockout"] = False
+            if HOURS in window:
+                window.at[day, HOURS] = 0
+    return window.loc[dates, "Units sold"]
+
+
+def backtest(history, horizon, clean_only):
+    if len(history) <= horizon:
+        return []
+    train, test = history.iloc[:-horizon], history.iloc[-horizon:]
+    fitted = fit(train, clean_only)
+    model, baseline, method = fitted
+    if not np.isfinite(baseline):
+        return []
+    recursive = forecast(train, horizon, fitted, clean_only)
+    # A fixed fit; each new one-day forecast can see yesterday's actual observations.
+    if model is None:
+        previous = target(history, clean_only).dropna()
+        daily = [previous.loc[previous.index < day].tail(7).mean() for day in test.index]
+    else:
+        daily = np.maximum(0, model.predict(features(history).loc[test.index]))
+    predictions = {"One day ahead, updated daily": pd.Series(daily, index=test.index),
+                   f"{horizon} days from one origin": recursive}
+    actual = test["Units sold"]
+    subsets = {"All recorded days": actual}
+    if "Stockout" in test:
+        subsets["Fully stocked days"] = actual.where(test["Stockout"].eq(False))
     rows = []
-    for label, errors in [
-        ("Selection", pd.concat(earlier) if earlier else pd.DataFrame()),
-        ("Final holdout", next((e for k, e in folds if k == 1), pd.DataFrame())),
-    ]:
-        for name in errors.dropna(axis=1):
-            e = errors[name]
-            rows.append({"Window": label, "Method": name, "Scored days": len(e),
-                         "MAE": e.abs().mean(), "RMSE": np.sqrt((e ** 2).mean())})
-    return final[winner], winner, pd.DataFrame(rows)
+    for protocol, pred in predictions.items():
+        for subset, truth in subsets.items():
+            error = (pred - truth).dropna()
+            if len(error):
+                rows.append({"Protocol": protocol, "Subset": subset, "Validation method": method,
+                             "From": test.index[0].date(), "Through": test.index[-1].date(),
+                             "Scored days": len(error), "MAE": error.abs().mean(),
+                             "RMSE": np.sqrt(error.pow(2).mean())})
+    return rows
 
 
 def main():
     import streamlit as st
 
-    st.set_page_config(page_title="Demand Forecasting Toolkit", layout="wide")
-    st.title("Demand Forecasting Toolkit")
+    st.set_page_config(page_title="Demand Forecasting Toolkit v3", layout="wide")
+    st.title("Demand Forecasting Toolkit v3")
+    st.write("Estimate daily sales under full availability using recent sales and stock-out history.")
     source = st.radio("Data source", ["Simulated sample", "Upload CSV"], horizontal=True)
     if source == "Simulated sample":
-        st.info("Generated sample data. No company or FreshRetailNet records are loaded.")
+        st.info("180-day simulated sample with daily stock-out flags. No company or FreshRetailNet records.")
         raw = sample()
     else:
-        st.caption("One location per file. Required: Date (YYYY-MM-DD), SKU, Units sold. "
-                   "Optional: Stockout (0/1) or stock_hour6_22_cnt.")
+        st.caption("One location per file. Required columns: Date (YYYY-MM-DD), SKU, Units sold. "
+                   "Optional: Stockout (0/1 or true/false), stock_hour6_22_cnt (0–17 hours), or both.")
         file = st.file_uploader("Daily sales CSV", type="csv")
         if file is None:
             return
         try:
             raw = pd.read_csv(file, dtype=str, keep_default_na=False)
-        except (ValueError, UnicodeError) as exc:
+        except (UnicodeError, ValueError) as exc:
             st.error(str(exc))
             return
     try:
@@ -186,52 +183,50 @@ def main():
     except ValueError as exc:
         st.error(str(exc))
         return
-
     sku = st.selectbox("SKU", sorted(data["SKU"].unique()))
-    days = st.radio("Days ahead", [7, 14, 30], horizontal=True)
-    hist = data.loc[data["SKU"].eq(sku)].set_index("Date").asfreq("D")
-    tracks = {"Observed-sales forecast": False}
-    if "Stockout" in hist:
-        flagged = hist["Stockout"].eq(True)
-        with st.expander(f"Recorded stock-out days: {flagged.sum()}"):
-            st.dataframe(hist.loc[flagged, ["Units sold"]])
-        tracks["Fully stocked forecast"] = True
+    horizon = st.radio("Forecast horizon (days)", [7, 14, 30], horizontal=True)
+    columns = [c for c in ["Units sold", "Stockout", HOURS] if c in data]
+    history = data.loc[data["SKU"].eq(sku)].set_index("Date")[columns].asfreq("D")
+    tracks = []
+    if "Stockout" in history:
+        flagged = history["Stockout"].eq(True)
+        with st.expander(f"Stock-out days ({int(flagged.sum())})"):
+            st.dataframe(history.loc[flagged])
+        if history["Stockout"].eq(False).any():
+            tracks.append(("Fully stocked forecast", True))
+            if st.checkbox("Also forecast observed sales using all recorded days"):
+                tracks.append(("Observed-sales forecast", False))
+        else:
+            st.warning("All recorded days had stock-outs. Showing observed sales only.")
+            tracks.append(("Observed-sales forecast", False))
     else:
-        st.info("Stock status is unknown. Supply availability flags for a fully stocked forecast.")
-    st.caption(f"Missing calendar days: {hist['Units sold'].isna().sum()}. "
-               "Missing dates remain unknown. Recorded zero sales are retained.")
-    if LGBMRegressor is None:
-        st.caption("LightGBM is unavailable. The recent and weekday means are compared.")
-
+        st.info("No availability data supplied. Forecasting observed sales only.")
+        tracks.append(("Observed-sales forecast", False))
+    st.caption(f"Missing calendar days: {history['Units sold'].isna().sum()}. "
+               "Missing days remain unknown; recorded zero sales are retained.")
     result = pd.DataFrame()
-    methods, reports = {}, []
-    for label, clean_only in tracks.items():
-        pred, winner, report = run_track(hist, days, clean_only)
-        if pred is None:
-            st.warning("No fully stocked observations for this SKU.")
-            continue
-        result[label] = pred
-        methods[label] = winner
-        st.write(f"{label}: {winner}")
-        if not report.empty:
-            reports.append(report.assign(Forecast=label))
+    reports, methods = [], {}
+    for label, clean_only in tracks:
+        fitted = fit(history, clean_only)
+        result[label] = forecast(history, horizon, fitted, clean_only)
+        methods[label] = fitted[2]
+        st.write(f"{label} — {fitted[2]}")
+        reports.extend(dict(row, Forecast=label) for row in backtest(history, horizon, clean_only))
 
-    st.subheader("Recorded sales and future forecasts")
-    chart = pd.concat([hist["Units sold"].rename("Actual sales"), result], axis=1)
-    st.line_chart(chart.rename_axis("Date"))
-    st.caption("Fully stocked forecasts estimate sales under availability. "
-               "Actual lost sales during stock-outs are unknown.")
-
-    st.subheader("Historical forecast accuracy")
-    st.caption("Earlier blocks select the method by mean absolute error (MAE). "
-               "The latest block is reserved for evaluation. Each block spans the "
-               "selected horizon. Scored days exclude missing targets and, for the "
-               "fully stocked forecast, stock-outs. Lower MAE and RMSE are better.")
+    st.subheader("Actual sales and forecasts")
+    actual = history["Units sold"].rename("Actual sales")
+    st.line_chart(pd.concat([actual, result], axis=1).rename_axis("Date"))
+    st.caption("Beyond day one, predicted sales enter the history. The fully stocked scenario "
+               "assumes future days are fully available. The observed-sales scenario leaves "
+               "future stock status unknown. Neither measures lost sales directly.")
+    st.subheader("Historical validation")
+    st.caption("The latest horizon is held out before fitting. One-day scores use actual past "
+               "sales as they become available; fixed-origin forecasts use no holdout observations. "
+               "Errors are in the uploaded sales units. Lower is better.")
     if reports:
-        st.dataframe(pd.concat(reports, ignore_index=True), hide_index=True)
-    st.caption("An absent window has insufficient history or no scorable days. "
-               "Without selection scores, the recent mean is used.")
-
+        st.dataframe(pd.DataFrame(reports), hide_index=True)
+    else:
+        st.info("Insufficient pre-holdout history or scorable dates for this selection.")
     export = result.rename_axis("Date").reset_index()
     export.insert(1, "SKU", sku)
     export["Source"] = source
